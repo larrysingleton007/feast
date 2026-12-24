@@ -1,0 +1,101 @@
+name: macOS unit test trial
+
+on:
+  push:
+    branches: [ci/issue-15291-macos-runner-trial]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-trial-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  combined:
+    if: github.repository == 'larrysingleton007/feast'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      OS: macos-15
+      FEAST_USAGE: "False"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          architecture: arm64
+          python-version: |
+            3.11
+            3.12
+            3.13
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Prepare the trial
+        run: |
+          command -v make || brew install make
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-trial" >> "$GITHUB_ENV"
+          test "$(uname -m)" = arm64
+          df -kP "$RUNNER_TEMP"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: ${{ runner.temp }}/uv-trial
+          key: macos-trial-${{ github.run_id }}
+      - name: Verify that a failed middle stage fails the run after Python 3.13
+        run: bash .github/macos-trial.sh probe
+      - name: Run the three Python suites in sequence
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: bash .github/macos-trial.sh run
+      - name: Collect measurements
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-trial-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trial-results
+          retention-days: 7
+          if-no-files-found: error
+
+  control:
+    if: github.repository == 'larrysingleton007/feast'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    env:
+      OS: macos-15
+      PYTHON: ${{ matrix.python-version }}
+      FEAST_USAGE: "False"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: arm64
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: command -v make || brew install make
+      - name: Install dependencies
+        run: |
+          export UV_COMPILE_BYTECODE=1
+          make install-python-dependencies-ci
+          uv run --no-sync python -m compileall -q -j 0 sdk/python/feast
+      - name: Test Python
+        env:
+          UV_NO_SYNC: "1"
+          RAY_DISABLE_RUNTIME_ENV_HOOK: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTEST_UNIT_WORKERS: "4"
+        run: |
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          site="$GITHUB_WORKSPACE/.venv/lib/python$PYTHON/site-packages"
+          export PYTHONPATH="$GITHUB_WORKSPACE/sdk/python:${PYTHONPATH}:$site"
+          make test-python-unit
+      - run: uv cache prune --ci
