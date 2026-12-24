@@ -53,6 +53,7 @@ root=$PWD
 temp=$(mktemp -d "$RUNNER_TEMP/feast-$version.XXXXXXXX")
 checkout="$temp/source"
 start=$SECONDS
+test_seconds=0
 sample_disk() {
     df -kP "$temp" | awk 'NR == 2 { print $4 }' >> "$temp/free"
 }
@@ -71,8 +72,8 @@ finish() {
         git worktree remove --force "$checkout" || rc=1
     fi
     uv cache prune --ci || rc=1
-    printf '\n- Python %s, exit %s, %ss, minimum free %s KiB\n' \
-        "$version" "$rc" "$((SECONDS-start))" "$minimum" >> "$results/summary.md"
+    printf '\n- Python %s, exit %s, total %ss, testing %ss, minimum free %s KiB\n' \
+        "$version" "$rc" "$((SECONDS-start))" "$test_seconds" "$minimum" >> "$results/summary.md"
     if [[ -f "$results/$version.txt" ]]; then
         cat "$results/$version.txt" >> "$results/summary.md"
     fi
@@ -100,7 +101,9 @@ export PYTHONPATH="$PWD/sdk/python:$PWD/.venv/lib/python$version/site-packages"
 uv run --no-sync python "$root/.github/verify-macos-trial.py" "$version"
 sample_disk
 rc=0
+before_tests=$SECONDS
 make test-python-unit > "$temp/pytest.log" 2>&1 || rc=$?
+test_seconds=$((SECONDS-before_tests))
 tail -35 "$temp/pytest.log"
 if [[ $rc -ne 0 ]]; then
     grep -E 'FAILED|ERROR|^E ' "$temp/pytest.log" | tail -100 || true
