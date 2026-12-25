@@ -1,0 +1,123 @@
+name: Concurrent Python suites on one Mac
+
+on:
+  push:
+    branches: [ci/issue-7474-concurrent-mac-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    if: github.repository == 'larrysingleton007/feast'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      OS: macos-15
+      FEAST_USAGE: "False"
+      UV_NO_SYNC: "1"
+      RAY_DISABLE_RUNTIME_ENV_HOOK: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTEST_UNIT_WORKERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          architecture: arm64
+          python-version: |
+            3.11
+            3.12
+            3.13
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Run concurrent unit suites
+        id: concurrent
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$PWD
+          trial=$(mktemp -d "$RUNNER_TEMP/concurrent.XXXXXXXX")
+          export UV_CACHE_DIR="$trial/cache"
+          versions=(3.11 3.12 3.13)
+          sysctl hw.memsize hw.logicalcpu
+          df -kP "$trial"
+          echo "Trial directory: $trial"
+
+          sample() {
+            # Sum RSS for this shell's descendants. Shared pages may be counted twice.
+            ps -axo pid=,ppid=,rss= | awk -v root="$$" '
+              { parent[$1]=$2; rss[$1]=$3 }
+              END {
+                for (pid in parent) {
+                  p=pid
+                  while (p > 1 && p != root && p in parent) p=parent[p]
+                  if (p == root) total+=rss[pid]
+                }
+                printf "%.0f ", total
+              }'
+            df -kP "$trial" | awk 'NR==2 {print $4}'
+          }
+
+          # Use a separate shell, worktree, temp directory and venv for each version.
+          suite() {
+            export PYTHON="$1"
+            checkout="$trial/source-$PYTHON"
+            interpreter=$(command -v "python$PYTHON")
+            git worktree add --quiet --detach "$checkout" HEAD
+            trap 'cd "$root" && git worktree remove --force "$checkout"' EXIT
+            cd "$checkout"
+            export TMPDIR="$trial/tmp-$PYTHON"
+            mkdir "$TMPDIR"
+            uv venv --python "$interpreter" .venv
+            source .venv/bin/activate
+            python --version
+            UV_COMPILE_BYTECODE=1 make install-python-dependencies-ci
+            uv run --no-sync python -m compileall -q -j 1 sdk/python/feast
+            export PYSPARK_PYTHON="$PWD/.venv/bin/python"
+            export PYSPARK_DRIVER_PYTHON="$PYSPARK_PYTHON"
+            export PYTHONPATH="$PWD/sdk/python:$PWD/.venv/lib/python$PYTHON/site-packages"
+            date +%s > "$trial/$PYTHON.start"
+            make test-python-unit
+            date +%s > "$trial/$PYTHON.end"
+            test -s coverage.xml
+            cp coverage.xml "$trial/coverage-$PYTHON.xml"
+          }
+
+          sample > "$trial/samples"
+          while sleep 5; do sample; done >> "$trial/samples" &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          pids=()
+          for version in "${versions[@]}"; do
+            suite "$version" > "$trial/$version.log" 2>&1 &
+            pids+=("$!")
+          done
+
+          result=0
+          for i in "${!versions[@]}"; do
+            version=${versions[$i]}
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "Python $version exit=$rc"
+            if ((rc != 0)); then
+              result=1
+              tail -25 "$trial/$version.log"
+            fi
+            grep -E 'Using CPython|[0-9]+ passed|^FAILED |^ERROR ' "$trial/$version.log" | tail -10 || true
+          done
+          kill "$sampler" 2>/dev/null || true
+          wait "$sampler" 2>/dev/null || true
+          trap - EXIT
+          awk 'NR==1 {base=min=$2} $1>peak {peak=$1} $2<min {min=$2}
+               END {print "RSS peak KiB", peak, "disk delta KiB", base-min, "minimum free KiB", min}' "$trial/samples"
+          if ((result == 0)); then
+            latest=$(sort -nr "$trial"/*.start | head -1)
+            earliest=$(sort -n "$trial"/*.end | head -1)
+            echo "All three test targets overlapped for $((earliest-latest)) seconds"
+            test "$earliest" -gt "$latest"
+          fi
+          echo "Elapsed seconds: $SECONDS"
+          exit "$result"
