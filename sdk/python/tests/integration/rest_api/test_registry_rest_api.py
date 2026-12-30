@@ -385,25 +385,43 @@ class TestRegistryServerRest:
         assert data["description"] == "City name for the ZIP code"
 
     def test_features_all(self, feast_rest_client):
-        """Test listing all features across projects."""
+        """Test listing all features across projects and pages."""
         response = feast_rest_client.get("/features/all")
         data = APITestHelpers.validate_response_success(response)
+        pagination = data["pagination"]
+        limit = pagination["limit"]
+        total = pagination["totalCount"]
+        assert limit == 50
+        assert total > 0
+        total_pages = (total + limit - 1) // limit
 
-        features = data["features"]
-        assert isinstance(features, list)
-        assert len(features) > 0
+        feature_ids: set[tuple[str, str, str]] = set()
+        for page in range(1, total_pages + 1):
+            if page > 1:
+                response = feast_rest_client.get("/features/all", params={"page": page})
+                data = APITestHelpers.validate_response_success(response)
 
-        # Validate required fields in each feature
-        for feature in features:
-            APITestHelpers.validate_feature_structure(feature)
-            assert "project" in feature
-            assert isinstance(feature["project"], str)
+            pagination = data["pagination"]
+            assert pagination["page"] == page
+            assert pagination["limit"] == limit
+            assert pagination["totalCount"] == total
+            assert pagination["totalPages"] == total_pages
+            assert pagination.get("hasNext", False) == (page < total_pages)
+            assert pagination.get("hasPrevious", False) == (page > 1)
 
-        # Validate expected projects are present
-        actual_projects = set(f["project"] for f in features)
+            features = data["features"]
+            assert isinstance(features, list)
+            assert len(features) == min(limit, total - (page - 1) * limit)
+            for feature in features:
+                APITestHelpers.validate_feature_structure(feature)
+                assert isinstance(feature["project"], str)
+                feature_ids.add(
+                    (feature["project"], feature["featureView"], feature["name"])
+                )
+
+        assert len(feature_ids) == total
+        actual_projects = {project for project, _, _ in feature_ids}
         assert RegistryTestConfig.PROJECT_NAMES.issubset(actual_projects)
-
-        APITestHelpers.validate_pagination_all_endpoint(data, "features")
 
     # Project Tests
     @pytest.mark.parametrize(
